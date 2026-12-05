@@ -129,6 +129,18 @@ CONFIG_INT("crop.button_SET",       SET_button, 1);
 static CONFIG_INT("crop.button_H-Shutter", Half_Shutter, 2);
 CONFIG_INT("crop.button_INFO",      INFO_button, 6);  /* 6 = Quick Panel (EOS M default) */
 static CONFIG_INT("crop.shutter_rec", Shutter_rec, 0); /* EOS M slim: 0=OFF, 1=half-press starts/stops recording */
+CONFIG_INT("crop.auto_refocus", Auto_refocus, 0); /* EOS M slim: 0=OFF, 1=ON, 2=ON + REC */
+CONFIG_INT("crop.auto_refocus_sens", Auto_refocus_sens, 1); /* EOS M slim: 0=Low, 1=Medium, 2=High */
+static CONFIG_INT("af.roi", afd_roi_menu, 1); /* EOS M slim: 0=Wide 1/4, 1=Tight 1/8 */
+CONFIG_INT("crop.auto_refocus_method", Auto_refocus_method, 0); /* EOS M slim: 0=Canon AF, 1=MPU drive (not recording) */
+CONFIG_INT("crop.auto_refocus_af", Auto_refocus_af, 0); /* EOS M slim: MPU drive refocus search: 0=Local (default), 1=Full (B) */
+CONFIG_INT("crop.auto_refocus_mpu_rec", Auto_refocus_mpu_rec, 0); /* EOS M slim: MPU drive refocus while RAW recording: 0=OFF, 1=ON */
+CONFIG_INT("crop.auto_refocus_persist", Auto_refocus_persist, 1); /* patch 9: 0=Normal (patches 1-8 retries), 1=Persistent never-give-up hunt */
+CONFIG_INT("crop.auto_refocus_tol", Auto_refocus_tol, 1); /* patch 10: good-enough tolerance: 0=Strict 92 %, 1=Normal 88 %, 2=Relaxed 85 % */
+CONFIG_INT("crop.auto_lens_profile", Auto_lens_profile, 1); /* patch 14: measure each lens/zoom focus-peak width once (0=OFF, 1=ON default) */
+CONFIG_INT("crop.refocus_defocus", Refocus_defocus, 0); /* patch 14: Refocus test defocus: 0=Auto (lens profile, default), 1=Fixed 60-150-400 */
+CONFIG_INT("crop.af_landing", AF_landing, 0); /* patch 11: MPU AF landing: 0=Re-catch (closed loop, default), 1=Classic (patch 10 landing) */
+CONFIG_INT("crop.shutter_zoom", Shutter_zoom, 0); /* EOS M slim: 0=OFF, 1=hold x10, 2=sticky x10, 3=AF assist */
 CONFIG_INT("crop.arrows_U_D",       Arrows_U_D, 3); /* ISO */
 CONFIG_INT("crop.more_hacks",       more_hacks, 1);
 /* Starting shutter (FILM): applied once, on the first boot after a new build is installed, after the saved settings
@@ -144,6 +156,13 @@ static CONFIG_INT("crop.arrows_L_R",       Arrows_L_R, 2); /* Aperture */
  * config files of older builds, and must not run over the defaults (they turned the default INFO
  * button, Quick Panel, into OFF). */
 static CONFIG_INT("crop.button_map_v",     crop_settings_ver, CROP_SETTINGS_VERSION);
+
+/* Patch 10/B: "good enough" tolerance for the Auto-refocus/hunt decisions. */
+static int aref_tol_pct(void)
+{
+    static const int8_t tol[3] = { 92, 88, 85 };
+    return tol[COERCE(Auto_refocus_tol, 0, 2)];
+}
 
 enum crop_preset {
     CROP_PRESET_OFF = 0,
@@ -317,6 +336,283 @@ static void slim_zoom_from_x10(void)
         canon_gui_enable_front_buffer(0);
     wait_lv_frames(1);
     redraw();
+}
+
+int crop_rec_lv_transition_busy(void);
+
+/* EOS M slim: one-shot AF assist (Settings -> Shutter zoom -> AF). */
+#define SLIM_AF_SETTLE_MS   350   /* let Canon finish the x10 switch and IS settle first */
+#define SLIM_AF_BLIND_MS   1500   /* AF time when Canon reports no status */
+#define SLIM_AF_MAX_MS     4000   /* hard limit for one reported AF run */
+#define SLIM_AF_RELEASE_MS  150   /* pause around releasing the remote line */
+#define SLIM_AF_INPLACE_SETTLE_MS 30 /* in-place AF has no zoom switch to wait for */
+
+enum slim_af_state
+{
+    SLIM_AF_IDLE = 0,
+    SLIM_AF_SETTLE,
+    SLIM_AF_WAIT_START,
+    SLIM_AF_RUNNING,
+    SLIM_AF_RETRY_WAIT,
+    SLIM_AF_RELEASE,
+    SLIM_AF_HOLD,
+};
+
+static volatile int slim_af_request = 0;
+static int afdiag_lens_test;
+static volatile int afdiag_afdrive_busy;   /* AF drive (MPU) running; defined in eosm_af.inc */
+static volatile int afdiag_afsearch_busy;  /* AF search (MPU) running; defined in eosm_af.inc */
+static int aref_is_idle(void);
+static volatile int slim_af_result_count = 0;
+static volatile int slim_af_last_result = 0; /* payload of the last PROP_LV_AF_RESULT: 0 = OK, 1 = failed */
+static int slim_af_result_seen = 0;
+static int slim_af_inplace = 0;
+static int slim_af_state = SLIM_AF_IDLE;
+static int slim_af_since = 0;
+static int slim_af_sw1_held = 0;
+static int slim_af_retries = 0;
+
+/* Only ever release a remote half-press that this sequence made itself. */
+static void slim_af_sw1(int on)
+{
+    if (slim_af_sw1_held == on) return;
+    slim_af_sw1_held = on;
+    SW1(on, 0);
+}
+
+static int slim_af_can_start(void)
+{
+    return is_EOSM && lv && is_movie_mode() && CROP_PRESET_MENU &&
+           !RECORDING && !gui_menu_shown() && lv_disp_mode == 0 &&
+           !is_manual_focus() && lv_dispsize == 5 &&
+           !crop_rec_lv_transition_busy();
+}
+
+static int slim_af_can_start_inplace(void)
+{
+    return is_EOSM && lv && is_movie_mode() && CROP_PRESET_MENU &&
+           !gui_menu_shown() && lv_disp_mode == 0 && !is_manual_focus() &&
+           !crop_rec_lv_transition_busy();
+}
+
+static void slim_af_finish(void)
+{
+    slim_af_sw1(0);
+    slim_af_state = SLIM_AF_IDLE;
+    slim_af_request = 0;
+    slim_af_inplace = 0;
+    slim_af_retries = 0;
+    /* No-op unless we are still idle in x10; leaving x10 restarts the guard. */
+    slim_zoom_from_x10();
+}
+
+/* Returns 1 while the sequence owns Live View. */
+static int slim_af_step(void)
+{
+    int now = get_ms_clock();
+
+    if (slim_af_state == SLIM_AF_IDLE)
+    {
+        if (!slim_af_request) return 0;
+        if (afdiag_lens_test)
+        {
+            /* the AF lens test owns the lens and the remote half-press */
+            slim_af_request = 0;
+            return 0;
+        }
+        int inplace = (slim_af_request == 2);
+        slim_af_request = 0;
+        if (inplace)
+        {
+            if (!slim_af_can_start_inplace()) return 0;
+            slim_af_inplace = 1;
+            slim_af_retries = 0;
+            slim_af_result_seen = slim_af_result_count;
+            slim_af_state = SLIM_AF_SETTLE;
+            slim_af_since = now;
+            return 1;
+        }
+        if (!slim_af_can_start()) return 0;
+
+        slim_zoom_to_x10();
+        if (lv_dispsize != 10) return 0;
+
+        slim_af_retries = 0;
+        slim_af_result_seen = slim_af_result_count;
+        slim_af_state = SLIM_AF_SETTLE;
+        slim_af_since = now;
+        return 1;
+    }
+
+    /* Recording, a menu, SET or a lens switch took x10 away: stop cleanly. */
+    if (!lv || gui_menu_shown() || is_manual_focus() ||
+        (!slim_af_inplace && (RECORDING || lv_dispsize != 10)))
+    {
+        slim_af_finish();
+        return 0;
+    }
+
+    switch (slim_af_state)
+    {
+        case SLIM_AF_SETTLE:
+            if (now - slim_af_since < (slim_af_inplace ? SLIM_AF_INPLACE_SETTLE_MS : SLIM_AF_SETTLE_MS))
+                return 1;
+            /* Snapshot right before remote SW1(1) so stale prior results are ignored. */
+            slim_af_result_seen = slim_af_result_count;
+            slim_af_sw1(1);
+            slim_af_state = SLIM_AF_WAIT_START;
+            slim_af_since = now;
+            return 1;
+
+        case SLIM_AF_WAIT_START:
+            /* End on Canon's AF result.  Fixed AF time only as a fallback. */
+            if (slim_af_result_count != slim_af_result_seen)
+            {
+                if (!slim_af_inplace && !RECORDING && slim_af_last_result != 0 && slim_af_retries < 1)
+                {
+                    slim_af_retries++;
+                    slim_af_sw1(0);
+                    slim_af_state = SLIM_AF_RETRY_WAIT;
+                    slim_af_since = now;
+                }
+                else
+                {
+                    slim_af_state = SLIM_AF_RELEASE;
+                    slim_af_since = now;
+                }
+            }
+            else if (lv_focus_status == 3)
+                slim_af_state = SLIM_AF_RUNNING;
+            else if (now - slim_af_since >= SLIM_AF_BLIND_MS)
+            {
+                slim_af_state = SLIM_AF_RELEASE;
+                slim_af_since = now;
+            }
+            return 1;
+
+        case SLIM_AF_RUNNING:
+            if (slim_af_result_count != slim_af_result_seen)
+            {
+                if (!slim_af_inplace && !RECORDING && slim_af_last_result != 0 && slim_af_retries < 1)
+                {
+                    slim_af_retries++;
+                    slim_af_sw1(0);
+                    slim_af_state = SLIM_AF_RETRY_WAIT;
+                    slim_af_since = now;
+                }
+                else
+                {
+                    slim_af_state = SLIM_AF_RELEASE;
+                    slim_af_since = now;
+                }
+            }
+            else if (lv_focus_status != 3 || now - slim_af_since >= SLIM_AF_MAX_MS)
+            {
+                slim_af_state = SLIM_AF_RELEASE;
+                slim_af_since = now;
+            }
+            return 1;
+
+        case SLIM_AF_RETRY_WAIT:
+            if (now - slim_af_since < SLIM_AF_RELEASE_MS)
+                return 1;
+            slim_af_result_seen = slim_af_result_count;
+            slim_af_sw1(1);
+            slim_af_state = SLIM_AF_WAIT_START;
+            slim_af_since = now;
+            return 1;
+
+        case SLIM_AF_RELEASE:
+            if (now - slim_af_since < SLIM_AF_RELEASE_MS)
+                return 1;
+            slim_af_sw1(0);
+            slim_af_state = SLIM_AF_HOLD;
+            slim_af_since = now;
+            return 1;
+
+        case SLIM_AF_HOLD:
+            if (now - slim_af_since < SLIM_AF_RELEASE_MS)
+                return 1;
+            /* The remote line is released; what is left is the user's finger. */
+            if (get_halfshutter_pressed())
+                return 1;
+            slim_af_finish();
+            return 0;
+    }
+
+    slim_af_finish();
+    return 0;
+}
+
+/* Settings -> Shutter zoom: half-shutter x10 like SET (hold or sticky), or AF assist. */
+static int slim_handle_shutter_zoom(unsigned int key)
+{
+    if (!Shutter_zoom || Shutter_rec || !is_EOSM) return 0;
+    if (!lv || gui_menu_shown() || RECORDING) return 0;
+    if (lv_disp_mode != 0) return 0;
+
+    int base = slim_lv_base_zoom();
+    int mode = Shutter_zoom;
+
+    if (mode == 3)
+    {
+        if (is_manual_focus())
+        {
+            /* Nothing to autofocus: behave like ON (hold to zoom). */
+            mode = 1;
+        }
+        else
+        {
+            if (is_movie_mode() && CROP_PRESET_MENU)
+            {
+                if (key == MODULE_KEY_PRESS_HALFSHUTTER)
+                {
+                    if (lv_dispsize == base && slim_af_state == SLIM_AF_IDLE &&
+                        !slim_af_request && !afdiag_lens_test && !afdiag_afdrive_busy)
+                    {
+                        slim_af_request = 1;
+                        return 1;
+                    }
+                    if (slim_af_state != SLIM_AF_IDLE || slim_af_request)
+                        return 1;
+                }
+                if (key == MODULE_KEY_UNPRESS_HALFSHUTTER &&
+                    (slim_af_state != SLIM_AF_IDLE || slim_af_request))
+                    return 1;
+            }
+            return 0;
+        }
+    }
+
+    if (mode == 1)
+    {
+        if (key == MODULE_KEY_PRESS_HALFSHUTTER && lv_dispsize == base)
+        {
+            slim_zoom_to_x10();
+            return 1;
+        }
+        if (key == MODULE_KEY_UNPRESS_HALFSHUTTER && lv_dispsize == 10)
+        {
+            slim_zoom_from_x10();
+            return 1;
+        }
+    }
+    else if (mode == 2)
+    {
+        if (key == MODULE_KEY_PRESS_HALFSHUTTER)
+        {
+            if (lv_dispsize == base)
+                slim_zoom_to_x10();
+            else if (lv_dispsize == 10)
+                slim_zoom_from_x10();
+            return 1;
+        }
+        /* Swallow half-shutter release so Canon does not disturb x10 preview. */
+        if (key == MODULE_KEY_UNPRESS_HALFSHUTTER)
+            return 1;
+    }
+
+    return 0;
 }
 
 /* EOS M Settings -> SET Button. Keep this independent of the legacy SET
@@ -506,6 +802,9 @@ static unsigned int photo_keypress_cbr(unsigned int key)
     
     if (lv && !gui_menu_shown() && !is_movie_mode())
     {
+        if (is_EOSM && slim_handle_shutter_zoom(key))
+            return 0;
+
         if (slim_handle_main_dial_shutter(key))
             return 0;
 
@@ -7266,6 +7565,8 @@ static void slim_zoom_x5(int * fresh)
     }
 }
 
+#include "eosm_af.inc"
+
 /* when closing ML menu, check whether we need to refresh the LiveView */
 static unsigned int crop_rec_polling_cbr(unsigned int unused)
 {
@@ -7291,6 +7592,8 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
         }
         return CBR_RET_CONTINUE;
     }
+
+    eosm_af_polling_top();
 
     /* touch/Movie-tab shortcuts inject Q+SET into an open menu — not used on slim. */
 #ifndef CONFIG_SLIM_MENUS
@@ -7395,7 +7698,10 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
         if (!RECORDING && is_movie_mode() && CROP_PRESET_MENU && slim_film_active() != slim_film_at_open)
             slim_film_cover_pending = 1;
     }
-    
+
+    if (eosm_af_polling_step())
+        return CBR_RET_CONTINUE;
+
     if (!lv || menu_shown || RECORDING_RAW || mlv_busy)
     {
         /* outside LV: no need to do anything */
@@ -8031,6 +8337,9 @@ static unsigned int crop_rec_keypress_cbr(unsigned int key)
             if (slim_handle_main_dial_shutter(key))
                 return 0;
 
+            if (slim_handle_shutter_zoom(key))
+                return 0;
+
             if (slim_handle_set_button(key))
                 return 0;
 
@@ -8584,6 +8893,18 @@ static const struct setting_range crop_settings[] = {
     SETTING(SET_button,                 1,       2,      1),  /* slim: x10 zoom / last settings */
     SETTING(INFO_button,                0,       6,      6),  /* default: Quick Panel */
     SETTING(Shutter_rec,                0,       1,      0),
+    SETTING(Shutter_zoom,               0,       3,      0),
+    SETTING(Auto_refocus,               0,       2,      0),
+    SETTING(Auto_refocus_sens,          0,       2,      1),
+    SETTING(afd_roi_menu,               0,       1,      1),
+    SETTING(Auto_refocus_method,        0,       1,      0),
+    SETTING(Auto_refocus_af,            0,       1,      0),
+    SETTING(Auto_refocus_mpu_rec,       0,       1,      0),
+    SETTING(Auto_refocus_persist,       0,       1,      1),
+    SETTING(Auto_refocus_tol,           0,       2,      1),
+    SETTING(Auto_lens_profile,          0,       1,      1),
+    SETTING(Refocus_defocus,            0,       1,      0),
+    SETTING(AF_landing,                 0,       1,      0),
     SETTING(Arrows_U_D,                 0,       3,      3),
     SETTING(tapdisp,                    0,       5,      1),
 };
@@ -8654,14 +8975,17 @@ static void crop_settings_load(void)
 
 static unsigned int crop_rec_init()
 {
-    //Will place afframe so that 2_1 HFR presets will work at least after restart
-    if (!is_manual_focus())
+    if (!is_camera("EOSM", "2.0.2"))
     {
-        center_lv_afframe();
-        msleep(200);
-        move_lv_afframe(0, 100);
-        msleep(200);
-        clear_lv_afframe();
+        //Will place afframe so that 2_1 HFR presets will work at least after restart
+        if (!is_manual_focus())
+        {
+            center_lv_afframe();
+            msleep(200);
+            move_lv_afframe(0, 100);
+            msleep(200);
+            clear_lv_afframe();
+        }
     }
     
     if (is_camera("EOSM", "2.0.2"))
@@ -8704,6 +9028,11 @@ static unsigned int crop_rec_init()
         crop_rec_menu[0].choices    = crop_choices_DIGIC_5;
         crop_rec_menu[0].max        = COUNT(crop_choices_DIGIC_5) - 1;
         crop_rec_menu[0].help       = crop_choices_help_DIGIC_5;
+        if (!is_manual_focus())
+        {
+            center_lv_afframe();
+            clear_lv_afframe();
+        }
     }
 
     /* default FPS timers are the same on all these models */
@@ -8778,6 +9107,10 @@ static unsigned int crop_rec_init()
         menu_add("Movie", crop_rec_menu_eosm, COUNT(crop_rec_menu_eosm));
         menu_add("Settings", expo_shutter_range_eosm, COUNT(expo_shutter_range_eosm));   /* set once */
         menu_add("Settings", slim_info_button_menu, COUNT(slim_info_button_menu));
+        afd_note_init();
+        afpr_load();
+        menu_add("Settings", slim_af_settings_menu, COUNT(slim_af_settings_menu));
+        menu_add("Settings", afdiag_menu, COUNT(afdiag_menu));
         menu_add("Settings", slim_more_hacks_menu, COUNT(slim_more_hacks_menu));
         lvinfo_add_items(info_items, COUNT(info_items));
         return 0;
@@ -8825,6 +9158,18 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(SET_button)
     MODULE_CONFIG(INFO_button)
     MODULE_CONFIG(Shutter_rec)
+    MODULE_CONFIG(Shutter_zoom)
+    MODULE_CONFIG(Auto_refocus)
+    MODULE_CONFIG(Auto_refocus_sens)
+    MODULE_CONFIG(afd_roi_menu)
+    MODULE_CONFIG(Auto_refocus_method)
+    MODULE_CONFIG(Auto_refocus_af)
+    MODULE_CONFIG(Auto_refocus_mpu_rec)
+    MODULE_CONFIG(Auto_refocus_persist)
+    MODULE_CONFIG(Auto_refocus_tol)
+    MODULE_CONFIG(AF_landing)
+    MODULE_CONFIG(Auto_lens_profile)
+    MODULE_CONFIG(Refocus_defocus)
     MODULE_CONFIG(shutter_init_build)
     MODULE_CONFIG(shutter_init_day)
     MODULE_CONFIG(tapdisp)
@@ -8836,6 +9181,7 @@ MODULE_CONFIGS_END()
 
 MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, crop_rec_polling_cbr, 0)
+    MODULE_CBR(CBR_VSYNC, afd_rec_vsync_cbr, 0)
     MODULE_CBR(CBR_RAW_INFO_UPDATE, raw_info_update_cbr, 0)
     MODULE_CBR(CBR_KEYPRESS, crop_rec_keypress_cbr, 0)
     MODULE_CBR(CBR_KEYPRESS, photo_keypress_cbr, 0)
@@ -8844,4 +9190,19 @@ MODULE_CBRS_END()
 MODULE_PROPHANDLERS_START()
     MODULE_PROPHANDLER(PROP_LV_ACTION)
     MODULE_PROPHANDLER(PROP_LV_DISPSIZE)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_DONE)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_PULSE_COUNT)
+    MODULE_PROPHANDLER(PROP_LV_LENS)
+    MODULE_PROPHANDLER(PROP_LV_AF_RESULT)
+    MODULE_PROPHANDLER(PROP_LV_AFFRAME)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_STATE)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_STATUS)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_DATA)
+    MODULE_PROPHANDLER(PROP_LV_FOCUS_CMD)
+    MODULE_PROPHANDLER(PROP_LVCAF_STATE)
+    MODULE_PROPHANDLER(PROP_LVAF_001D)
+    MODULE_PROPHANDLER(PROP_LV_LENS_DRIVE_REMOTE)
+    MODULE_PROPHANDLER(PROP_HALF_SHUTTER)
+    MODULE_PROPHANDLER(PROP_MOVIE_SERVO_AF)
+    MODULE_PROPHANDLER(PROP_LIVE_VIEW_AF_SYSTEM)
 MODULE_PROPHANDLERS_END()
