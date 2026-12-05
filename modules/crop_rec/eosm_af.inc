@@ -15,14 +15,14 @@ static struct menu_entry slim_af_settings_menu[] = {
     {
         .name      = "Shutter zoom",
         .priv      = &Shutter_zoom,
-        .max       = 3,
-        .choices   = CHOICES("OFF", "ON", "Sticky", "AF"),
+        .max       = 4,
+        .choices   = CHOICES("OFF", "ON", "Sticky", "AF", "MPU AF"),
         .edit_mode = EM_INLINE_ADJUST,
         .update    = slim_shutter_zoom_update,
         .icon_type = IT_DICE,
-        .help      = "Half-shutter x10 zoom (same as SET). ON: hold to zoom; Sticky: tap to toggle.",
-        .help2     = "AF: zoom to x10, autofocus once, return (AF lens; acts like ON with manual lens).\n"
-                     "Only in movie LV with ML overlays. Requires Half-Shutter Record = OFF.",
+        .help      = "Half-shutter x10 zoom, Canon AF assist (x10), or one-shot MPU AF (no zoom).",
+        .help2     = "AF: zoom to x10, Canon AF once, return. MPU AF: focus in place via MPU drive (no x10 zoom,\n"
+                     "also works during RAW REC if monitor is already open). Requires Half-Shutter Record = OFF.",
     },
     {
         .name      = "Auto refocus",
@@ -1692,6 +1692,7 @@ static int afd_fine = AFD_FINE_DEF;
 #define AFD_F_AREF           4      /* run for Auto refocus: Refocus AF = Local uses the local search */
 #define AFD_F_HUNT           8      /* patch 9: persistent hunt strategy override (afd_hunt_algo/speed/dir) */
 #define AFD_F_RT             16     /* patch 10: Refocus-test engine run: keep the strict tolerance thresholds */
+#define AFD_F_ONESHOT        32     /* Shutter zoom = MPU AF: one-shot strict MPU AF in current LV (no x10 zoom) */
 /* patch 10: 1 when the running engine pass is Auto refocus / persistent hunt: wider good-enough tolerance, fast
  * epilogue, verify skip, learned fine step.  Menu AF / bench / Refocus test keep it 0. */
 static int afd_tol_run = 0;
@@ -6123,10 +6124,10 @@ static int afd_engine(int mode, int flags)
         afd_hunt_speed = -1;
         afd_hunt_dir = 0;
     }
-    afd_abort_on_servo = (flags & AFD_F_AREF) ? 1 : 0;   /* only the Auto refocus engine path (see afd_must_abort) */
+    afd_abort_on_servo = (flags & (AFD_F_AREF | AFD_F_ONESHOT)) ? 1 : 0;   /* do not fight Canon Movie Servo AF */
     afd_abort_hs = (mode == 10) ? 1 : 0;
     /* Patch 10: Auto-refocus / hunt pass.  The Refocus test also sets AFD_F_AREF (for its local runs) but must
-     * keep the strict thresholds, hence AFD_F_RT.  Menu AF / bench / test paths stay afd_tol_run = 0. */
+     * keep the strict thresholds, hence AFD_F_RT.  Menu AF / one-shot / bench / test paths stay afd_tol_run = 0. */
     afd_tol_run = (mode == 0 && (flags & (AFD_F_AREF | AFD_F_HUNT)) && !(flags & AFD_F_RT)) ? 1 : 0;
     if (flags & AFD_F_REC)
     {
@@ -6141,7 +6142,7 @@ static int afd_engine(int mode, int flags)
     afd_sw_speed = afd_sw_speed_tbl[COERCE(afdiag_afsweepspd, 0, 2)];
     afd_sw_max0 = 0;
     afd_algo_cur = (mode == 0) ? afd_algo_menu_tbl[COERCE(afdiag_afalgo, 0, 4)] : 0;   /* the speed test and the bench set their own */
-    if (mode == 0 && (flags & AFD_F_AREF) && !Auto_refocus_af) afd_algo_cur = AFD_ALGO_LOCAL;   /* Auto refocus: Refocus AF = Local */
+    if (mode == 0 && (flags & (AFD_F_AREF | AFD_F_ONESHOT)) && !Auto_refocus_af) afd_algo_cur = AFD_ALGO_LOCAL;   /* Refocus AF = Local */
     if (mode == 0 && (flags & AFD_F_HUNT))
     {
         /* patch 9: the persistent hunt picks the algorithm / sweep speed / direction for this attempt only */
@@ -7712,6 +7713,47 @@ static void aref_mpu_exec(int fl)
         afd_note("# aref rec pct=%d ms=%d moves=%d\n", pct, aref_mpu_ms, aref_mpu_moves);
 }
 
+static volatile int slim_mpu_af_req = 0;      /* 0 idle, 1 requested by half-shutter, 2 running */
+static volatile int slim_mpu_af_flags = 0;
+static volatile int slim_mpu_af_notice = 0;   /* 1=need monitor Keep open before REC, 2=servo AF active */
+static int slim_mpu_af_post_t = 0;
+
+static int slim_mpu_af_trigger(int rec_raw)
+{
+    if (slim_mpu_af_req || afdiag_afdrive_busy || afdiag_afsearch_busy || afd_wk_req ||
+        afd_mon_closing || afd_mon_wake_busy ||
+        slim_af_state != SLIM_AF_IDLE || slim_af_request || afdiag_lens_test)
+        return 1;
+
+    if (is_continuous_af())
+    {
+        slim_mpu_af_notice = 2;
+        return 1;
+    }
+
+    if (rec_raw)
+    {
+        /* Never open/close the monitor or call task_create() while recording RAW. */
+        if (afdiag_afdrive_mon != 2 || !afd_mon_is_open || !afd_wk_ok)
+        {
+            slim_mpu_af_notice = 1;
+            return 1;
+        }
+        afdiag_afdrive_busy = 1;
+        slim_mpu_af_flags = AFD_F_QUIET | AFD_F_REC | AFD_F_ONESHOT;
+        slim_mpu_af_post_t = get_ms_clock();
+        slim_mpu_af_req = 1;
+        return 1;
+    }
+
+    afdiag_afdrive_busy = 1;
+    slim_mpu_af_flags = AFD_F_QUIET | AFD_F_ONESHOT;
+    slim_mpu_af_post_t = get_ms_clock();
+    slim_mpu_af_req = 1;
+    return 1;
+}
+
+static void aref_drop_ref(int now, int wait_ms, int forget);
 static void afpr_auto_poll(void);   /* defined after aref_drop_ref */
 static void afd_worker_task(void *unused)
 {
@@ -7719,6 +7761,36 @@ static void afd_worker_task(void *unused)
     while (1)
     {
         msleep(50);
+        if (slim_mpu_af_req == 1)
+        {
+            slim_mpu_af_req = 2;
+            int fl = slim_mpu_af_flags;
+            afdiag_afdrive_busy = 1;
+            int t0 = get_ms_clock();
+            int pct = -1;
+            if (afdiag_afdrive_mon && !afd_mon_is_open && !(fl & AFD_F_REC))
+                NotifyBox(2500, "MPU AF: opening monitor...");
+            if (!(fl & AFD_F_REC) && afdiag_afdrive_mon == 2 && afd_mon_is_open && !aref_zoom_noted)
+                afd_lens_refresh(150, 0);
+            if (lv && !is_manual_focus() && !gui_menu_shown() &&
+                ((fl & AFD_F_REC) ? RECORDING_RAW : !RECORDING))
+                pct = afd_engine(0, fl);
+            int ms = get_ms_clock() - t0;
+            /* Let Auto refocus learn the new user-focused subject rather than fighting it. */
+            aref_hunt_reset("oneshot");
+            aref_anchor_clear("oneshot");
+            afd_ref_max_reset("oneshot");
+            aref_drop_ref(get_ms_clock(), 300, 1);
+            if (fl & AFD_F_REC)
+                afd_note("# oneshot rec pct=%d ms=%d moves=%d\n", pct, ms, afd_moves);
+            else if (pct >= 0)
+                NotifyBox(1500, "MPU AF: %d%% (%d ms)", pct, ms);
+            else
+                NotifyBox(2000, "MPU AF: no lock (%d ms)", ms);
+            afdiag_afdrive_busy = 0;
+            slim_mpu_af_req = 0;
+            continue;
+        }
         if (afd_wk_req != 1) { afpr_auto_poll(); continue; }   /* patch 14: automatic lens profile */
         afd_wk_req = 2;
         int fl = afd_wk_flags;
@@ -7823,7 +7895,7 @@ static void afpr_auto_poll(void)
     if (afpr_dirty && now - afpr_save_t > 5000) afpr_save();   /* a failed / deferred write: retry every 5 s */
     int ok = Auto_lens_profile && is_EOSM && lv && !RECORDING && !RECORDING_RAW && !mlv_raw_rec_busy() && !gui_menu_shown() &&
              slim_af_state == SLIM_AF_IDLE && !slim_af_request && !is_manual_focus() && !get_halfshutter_pressed() &&
-             !afdiag_afdrive_busy && !afdiag_afsearch_busy && afd_wk_req == 0 && aref_phase == AREF_MON && aref_mpu_state == 0 &&
+             !afdiag_afdrive_busy && !afdiag_afsearch_busy && afd_wk_req == 0 && !slim_mpu_af_req && aref_phase == AREF_MON && aref_mpu_state == 0 &&
              aref_hunt_state == HUNT_IDLE && !aref_hunt_attempt_active && !afd_log_pending && !afd_mon_closing &&
              !afd_mon_wake_busy && (afd_rect_state == 0 || afd_rect_state >= 6) && lens_info.name[0] &&
              !is_continuous_af();   /* review: never against Movie Servo / continuous AF */
@@ -9040,7 +9112,7 @@ static void aref_hunt_step(int now, int path, int mpu_m)
         aref_hunt_next_at = now + 500;
         return;
     }
-    if (aref_phase != AREF_MON || afdiag_afdrive_busy || afd_wk_req ||
+    if (aref_phase != AREF_MON || afdiag_afdrive_busy || afd_wk_req || slim_mpu_af_req ||
         slim_af_state != SLIM_AF_IDLE || slim_af_request)
     {
         aref_hunt_next_at = now + 500;   /* AF machinery busy: look again shortly */
@@ -9397,7 +9469,7 @@ static void aref_step(void)
         }
         if (use)
         {
-            if (afdiag_afdrive_busy || afdiag_afsearch_busy || afd_wk_req)
+            if (afdiag_afdrive_busy || afdiag_afsearch_busy || afd_wk_req || slim_mpu_af_req)
             {
                 aref_next_at = now + 1000;   /* AF drive / search in use: look again shortly */
                 return;
@@ -9952,7 +10024,26 @@ static int eosm_af_polling_step(void)
         afdiag_sample();
         aref_step();
         static int wk_try_t = 0;
-        if (Auto_lens_profile && !afd_wk_ok && lv && !RECORDING && !RECORDING_RAW && !mlv_raw_rec_busy() &&
+        if (!lv)
+            slim_mpu_af_swallow = 0;
+        if (slim_mpu_af_notice)
+        {
+            int n = slim_mpu_af_notice;
+            slim_mpu_af_notice = 0;
+            if (n == 1)
+                NotifyBox(2500, "MPU AF REC: open monitor before REC");
+            else if (n == 2)
+                NotifyBox(2000, "MPU AF: turn off Movie Servo AF");
+        }
+        if (slim_mpu_af_req == 1 && !afd_wk_ok && !RECORDING && !RECORDING_RAW && !mlv_raw_rec_busy())
+            afd_worker_ensure();
+        if (slim_mpu_af_req == 1 && get_ms_clock() - slim_mpu_af_post_t > 2000)
+        {
+            slim_mpu_af_req = 0;
+            afdiag_afdrive_busy = 0;
+            NotifyBox(2000, "MPU AF: worker unavailable");
+        }
+        if ((Auto_lens_profile || Shutter_zoom == 4) && !afd_wk_ok && lv && !RECORDING && !RECORDING_RAW && !mlv_raw_rec_busy() &&
             get_ms_clock() - wk_try_t > 2000)
         {
             wk_try_t = get_ms_clock();

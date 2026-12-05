@@ -177,6 +177,7 @@ class TestFilmGateV9AfPortStatic(unittest.TestCase):
             "afdiag_menu",
             "slim_af_root_menu",
             "slim_shutter_zoom_update",
+            "slim_mpu_af_trigger",
             "eosm_af_polling_top",
             "eosm_af_polling_step",
             "afd_note_init",
@@ -250,6 +251,14 @@ class TestFilmGateV9AfPortStatic(unittest.TestCase):
         self.assertIn('menu_add("Settings", slim_af_root_menu, COUNT(slim_af_root_menu));', init_body)
         self.assertNotIn('menu_add("Settings", afdiag_menu', init_body)
 
+        # Shutter zoom = 4 (one-shot MPU AF) invariants
+        self.assertRegex(self.crop_raw, r'SETTING\s*\(\s*Shutter_zoom\s*,\s*0\s*,\s*4\s*,\s*0\s*\)')
+        self.assertIn('CHOICES("OFF", "ON", "Sticky", "AF", "MPU AF")', self.inc_raw)
+        self.assertIn("#define AFD_F_ONESHOT", self.inc_raw)
+        self.assertIn("AFD_F_QUIET | AFD_F_REC | AFD_F_ONESHOT", self.inc_raw)
+        self.assertIn("if (afdiag_afdrive_mon != 2 || !afd_mon_is_open || !afd_wk_ok)", self.inc_raw)
+        self.assertIn("if (RECORDING && !RECORDING_RAW)", self.crop_raw)
+
 
 class TestFilmGateV9AfLogic(unittest.TestCase):
     def test_lens_interpolation_with_copied_db(self):
@@ -280,6 +289,26 @@ class TestFilmGateV9AfLogic(unittest.TestCase):
             return 0
         self.assertEqual(handle_sz(3, 1, "PRESS_HALF"), 0)
         self.assertEqual(handle_sz(3, 0, "PRESS_HALF"), 1)
+
+    def test_oneshot_mpu_af_routing_matrix(self):
+        def route_mode4(shutter_rec, mf, rec, rec_raw, mon_open, wk_ok):
+            if shutter_rec:
+                return "blocked_shutter_rec"
+            if mf:
+                return "ignored_rec" if rec else "fallback_x10_zoom"
+            if rec and not rec_raw:
+                return "ignored_h264_rec"
+            if rec_raw:
+                return "mpu_af_rec" if (mon_open and wk_ok) else "notice_open_monitor"
+            return "mpu_af_idle"
+
+        self.assertEqual(route_mode4(1, 0, 0, 0, 1, 1), "blocked_shutter_rec")
+        self.assertEqual(route_mode4(0, 1, 0, 0, 0, 0), "fallback_x10_zoom")
+        self.assertEqual(route_mode4(0, 1, 1, 1, 1, 1), "ignored_rec")
+        self.assertEqual(route_mode4(0, 0, 1, 0, 1, 1), "ignored_h264_rec")
+        self.assertEqual(route_mode4(0, 0, 1, 1, 0, 1), "notice_open_monitor")
+        self.assertEqual(route_mode4(0, 0, 1, 1, 1, 1), "mpu_af_rec")
+        self.assertEqual(route_mode4(0, 0, 0, 0, 0, 0), "mpu_af_idle")
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ CONFIG_INT("crop.auto_refocus_tol", Auto_refocus_tol, 1); /* patch 10: good-enou
 CONFIG_INT("crop.auto_lens_profile", Auto_lens_profile, 1); /* patch 14: measure each lens/zoom focus-peak width once (0=OFF, 1=ON default) */
 CONFIG_INT("crop.refocus_defocus", Refocus_defocus, 0); /* patch 14: Refocus test defocus: 0=Auto (lens profile, default), 1=Fixed 60-150-400 */
 CONFIG_INT("crop.af_landing", AF_landing, 0); /* patch 11: MPU AF landing: 0=Re-catch (closed loop, default), 1=Classic (patch 10 landing) */
-CONFIG_INT("crop.shutter_zoom", Shutter_zoom, 0); /* EOS M slim: 0=OFF, 1=hold x10, 2=sticky x10, 3=AF assist */
+CONFIG_INT("crop.shutter_zoom", Shutter_zoom, 0); /* EOS M slim: 0=OFF, 1=hold x10, 2=sticky x10, 3=Canon AF, 4=MPU AF */
 CONFIG_INT("crop.arrows_U_D",       Arrows_U_D, 3); /* ISO */
 CONFIG_INT("crop.more_hacks",       more_hacks, 1);
 /* Starting shutter (FILM): applied once, on the first boot after a new build is installed, after the saved settings
@@ -544,15 +544,53 @@ static int slim_af_step(void)
     return 0;
 }
 
-/* Settings -> Shutter zoom: half-shutter x10 like SET (hold or sticky), or AF assist. */
+static int slim_mpu_af_trigger(int rec_raw);
+static volatile int slim_mpu_af_swallow = 0;
+
+/* Settings -> Shutter zoom: half-shutter x10 like SET (hold or sticky), Canon AF assist, or one-shot MPU AF. */
 static int slim_handle_shutter_zoom(unsigned int key)
 {
     if (!Shutter_zoom || Shutter_rec || !is_EOSM) return 0;
-    if (!lv || gui_menu_shown() || RECORDING) return 0;
+    if (!lv || gui_menu_shown()) return 0;
     if (lv_disp_mode != 0) return 0;
 
-    int base = slim_lv_base_zoom();
     int mode = Shutter_zoom;
+
+    if (mode == 4)
+    {
+        if (is_manual_focus())
+        {
+            if (RECORDING) return 0;
+            /* Manual lens: behave like ON (hold to x10 zoom) when not recording. */
+            mode = 1;
+        }
+        else
+        {
+            if (is_movie_mode())
+            {
+                if (key == MODULE_KEY_PRESS_HALFSHUTTER)
+                {
+                    /* Idle movie LV, or RAW recording when MPU monitor is already open (never H.264 REC). */
+                    if (RECORDING && !RECORDING_RAW)
+                        return 0;
+                    if (slim_mpu_af_trigger(RECORDING_RAW ? 1 : 0))
+                    {
+                        slim_mpu_af_swallow = 1;
+                        return 1;
+                    }
+                }
+                if (key == MODULE_KEY_UNPRESS_HALFSHUTTER && slim_mpu_af_swallow)
+                {
+                    slim_mpu_af_swallow = 0;
+                    return 1;
+                }
+            }
+            return 0;
+        }
+    }
+
+    if (RECORDING) return 0;
+    int base = slim_lv_base_zoom();
 
     if (mode == 3)
     {
@@ -8893,7 +8931,7 @@ static const struct setting_range crop_settings[] = {
     SETTING(SET_button,                 1,       2,      1),  /* slim: x10 zoom / last settings */
     SETTING(INFO_button,                0,       6,      6),  /* default: Quick Panel */
     SETTING(Shutter_rec,                0,       1,      0),
-    SETTING(Shutter_zoom,               0,       3,      0),
+    SETTING(Shutter_zoom,               0,       4,      0),
     SETTING(Auto_refocus,               0,       2,      0),
     SETTING(Auto_refocus_sens,          0,       2,      1),
     SETTING(afd_roi_menu,               0,       1,      1),
