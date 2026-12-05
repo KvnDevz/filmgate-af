@@ -3,6 +3,14 @@
  */
 
 /* ---- Section 1: Slim Settings AF menu entries ---- */
+static MENU_UPDATE_FUNC(slim_shutter_zoom_update)
+{
+    if (Shutter_zoom && Shutter_rec)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Disabled while Half-Shutter Record is ON.");
+    }
+}
+
 static struct menu_entry slim_af_settings_menu[] = {
     {
         .name      = "Shutter zoom",
@@ -10,6 +18,7 @@ static struct menu_entry slim_af_settings_menu[] = {
         .max       = 3,
         .choices   = CHOICES("OFF", "ON", "Sticky", "AF"),
         .edit_mode = EM_INLINE_ADJUST,
+        .update    = slim_shutter_zoom_update,
         .icon_type = IT_DICE,
         .help      = "Half-shutter x10 zoom (same as SET). ON: hold to zoom; Sticky: tap to toggle.",
         .help2     = "AF: zoom to x10, autofocus once, return (AF lens; acts like ON with manual lens).\n"
@@ -128,6 +137,7 @@ static struct menu_entry slim_af_settings_menu[] = {
                      "the sharpness, no jumps back to an estimated position. Classic: the patch 10 landing (jump back,\n"
                      "then a step walk, full re-sweep on a flat floor). Use Classic to compare or roll back.",
     },
+    MENU_EOL,
 };
 
 /* ---- Section 2: AF diagnostics, sharpness/ROI, lens profiles, MPU AF engine ---- */
@@ -155,7 +165,7 @@ static struct menu_entry slim_af_settings_menu[] = {
 #define AFDIAG_SHARP_MS      100   /* @SHARP spacing */
 #define AFDIAG_STEP_SETTLE   300   /* ms between lens_focus and the 'after' reading */
 
-static int afdiag_log = 1;        /* not CONFIG_INT; patch 15 / section 5: ON after every restart (all AF logging on by default) */
+static int afdiag_log = 0;        /* not CONFIG_INT: OFF after restart (enable in AF Diagnostics when debugging) */
 static int afdiag_lens_test = 0;  /* not CONFIG_INT: OFF after restart */
 
 /* internal event codes (property ids are all >= 0x80000000) */
@@ -7095,7 +7105,7 @@ static struct menu_entry afdiag_menu[] = {
         .icon_type = IT_DICE,
         .help      = "TEMPORARY diagnostics: log AF properties to ML/LOGS/AFDIAG.LOG.",
         .help2     = "ON + MPU also logs messages Canon sends to the MPU (lens/AF controller).\n"
-                     "ON after every restart (patch 15). Written to the card only when not recording.",
+                     "OFF after every restart. Enable ON or ON + MPU when debugging AF. Written to the card only when not recording.",
     },
     {
         .name      = "AF lens test",
@@ -7330,6 +7340,23 @@ static struct menu_entry afdiag_menu[] = {
         .help      = "FIELD TEST: run AF drive (MPU) 3 s into a RAW recording, log if recording is disturbed.",
         .help2     = "Needs monitor Keep open and already open (run AF drive first). Arm, then start RAW recording.\n"
                      "Evidence (REC line) goes to ML/LOGS/AFDRIVE.LOG after recording stops. One run, then disarms.",
+    },
+    MENU_EOL,
+};
+
+/* Compact 2-row entry in FilmGate V9 Settings tab (keeps Slim UI clean). */
+static struct menu_entry slim_af_root_menu[] = {
+    {
+        .name      = "Autofocus",
+        .select    = menu_open_submenu,
+        .help      = "Shutter zoom AF, Auto refocus, AF ROI, MPU drive, and lens profiles.",
+        .children  = slim_af_settings_menu,
+    },
+    {
+        .name      = "AF Diagnostics",
+        .select    = menu_open_submenu,
+        .help      = "AF logging, MPU drive monitor, lens profiling, and field tests.",
+        .children  = afdiag_menu,
     },
 };
 

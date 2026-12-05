@@ -9109,8 +9109,7 @@ static unsigned int crop_rec_init()
         menu_add("Settings", slim_info_button_menu, COUNT(slim_info_button_menu));
         afd_note_init();
         afpr_load();
-        menu_add("Settings", slim_af_settings_menu, COUNT(slim_af_settings_menu));
-        menu_add("Settings", afdiag_menu, COUNT(afdiag_menu));
+        menu_add("Settings", slim_af_root_menu, COUNT(slim_af_root_menu));
         menu_add("Settings", slim_more_hacks_menu, COUNT(slim_more_hacks_menu));
         lvinfo_add_items(info_items, COUNT(info_items));
         return 0;

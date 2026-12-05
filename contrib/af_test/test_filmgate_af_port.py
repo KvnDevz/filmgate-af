@@ -175,6 +175,8 @@ class TestFilmGateV9AfPortStatic(unittest.TestCase):
         required_defs = [
             "slim_af_settings_menu",
             "afdiag_menu",
+            "slim_af_root_menu",
+            "slim_shutter_zoom_update",
             "eosm_af_polling_top",
             "eosm_af_polling_step",
             "afd_note_init",
@@ -231,6 +233,22 @@ class TestFilmGateV9AfPortStatic(unittest.TestCase):
         self.assertNotIn("eosm_lv_guard", self.inc_raw)
         str_lits = re.findall(r'"(?:\\.|[^"\\])*"', self.inc_raw)
         self.assertEqual([s for s in str_lits if "%u" in s], [])
+
+        # Boot default: AF diag log OFF so daily shooting does not constantly write SD
+        self.assertRegex(self.inc_raw, r'static\s+int\s+afdiag_log\s*=\s*0\s*;')
+
+        # UI conflict warning when Half-Shutter Record blocks Shutter zoom
+        self.assertIn("if (Shutter_zoom && Shutter_rec)", self.inc_raw)
+        self.assertIn("MENU_WARN_NOT_WORKING", self.inc_raw)
+
+        # Collapsible Settings submenus: child arrays must end with MENU_EOL, root registered in Settings
+        for arr in ("slim_af_settings_menu", "afdiag_menu"):
+            m = re.search(rf'static struct menu_entry {arr}\[\]\s*=\s*\{{(.*?)\n\}};', self.inc_raw, re.S)
+            self.assertIsNotNone(m, f"Missing {arr}")
+            self.assertRegex(m.group(1), r'MENU_EOL\s*,?\s*$', f"{arr} must terminate with MENU_EOL")
+        init_body = self.crop_raw[self.crop_raw.index("static unsigned int crop_rec_init()"):]
+        self.assertIn('menu_add("Settings", slim_af_root_menu, COUNT(slim_af_root_menu));', init_body)
+        self.assertNotIn('menu_add("Settings", afdiag_menu', init_body)
 
 
 class TestFilmGateV9AfLogic(unittest.TestCase):
